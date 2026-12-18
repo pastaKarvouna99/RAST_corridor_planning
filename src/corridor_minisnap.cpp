@@ -15,6 +15,8 @@
 
 using namespace traj_opt;
 
+auto logger = rclcpp::get_logger("traj_opt");
+
 /********************************/
 /********** Poly Piece **********/
 /********************************/
@@ -215,12 +217,13 @@ int Trajectory::getPieceNum() const { return N; }
 void MiniSnap::reset(const Eigen::Matrix3d &head, const Eigen::Matrix3d &tail,
                      const std::vector<Eigen::Vector3d> &waypoints,
                      const std::vector<double> &         timeAlloc) {
-  ROS_INFO_STREAM("[TrajOpt] head state:\n" << head);
-  ROS_INFO_STREAM("[TrajOpt] tail state:\n" << tail);
+
+  RCLCPP_INFO_STREAM(logger, "[TrajOpt] head state:\n" << head);
+  RCLCPP_INFO_STREAM(logger, "[TrajOpt] tail state:\n" << tail);
   _headPVA = head;
   _tailPVA = tail;
-  ROS_INFO_STREAM("[TrajOpt] waypoints:" << waypoints.size());
-  ROS_INFO_STREAM("[TrajOpt] timeAlloc:" << timeAlloc.size());
+  RCLCPP_INFO_STREAM(logger, "[TrajOpt] waypoints:" << waypoints.size());
+  RCLCPP_INFO_STREAM(logger, "[TrajOpt] timeAlloc:" << timeAlloc.size());
   _waypoints = waypoints;
   _timeAlloc = timeAlloc;
   N          = timeAlloc.size();
@@ -352,7 +355,7 @@ void MiniSnap::getContinuityConstraint() {
 
 bool MiniSnap::solveQP() {
   IOSQP solver;
-  ROS_INFO("[TrajOpt] start solving");
+  RCLCPP_INFO(logger, "[TrajOpt] start solving");
   Eigen::VectorXd q;
   q.resize(N * (N_ORDER + 1) * DIM);
   q.setZero();
@@ -372,12 +375,12 @@ bool MiniSnap::solveQP() {
  */
 bool MiniSnap::optimize() {
   getCostFunc();
-  ROS_INFO("[TrajOpt] Generated Cost Func");
+  RCLCPP_INFO(logger, "[TrajOpt] Generated Cost Func");
   getHeadTailConstraint();
   getWaypointsConstraint();
-  ROS_INFO("[TrajOpt] Generated WaypointsConstraint");
+  RCLCPP_INFO(logger, "[TrajOpt] Generated WaypointsConstraint");
   getContinuityConstraint();
-  ROS_INFO("[TrajOpt] Generated ContinuityConstraint");
+  RCLCPP_INFO(logger, "[TrajOpt] Generated ContinuityConstraint");
   _lb            = _ub;
   bool isSuccess = solveQP();
   return isSuccess;
@@ -402,11 +405,11 @@ double MiniSnap::getMinimumCost() const { return _x.transpose() * _Q * _x; }
 void CorridorMiniSnap::reset(const Eigen::Matrix3d &head, const Eigen::Matrix3d &tail,
                              const std::vector<double> &                      timeAlloc,
                              const std::vector<Eigen::Matrix<double, 6, -1>> &corridors) {
-  ROS_INFO_STREAM("[TrajOpt] head state:\n" << head);
-  ROS_INFO_STREAM("[TrajOpt] tail state:\n" << tail);
+  RCLCPP_INFO_STREAM(logger, "[TrajOpt] head state:\n" << head);
+  RCLCPP_INFO_STREAM(logger, "[TrajOpt] tail state:\n" << tail);
   _headPVA = head;
   _tailPVA = tail;
-  ROS_INFO_STREAM("[TrajOpt] timeAlloc:" << timeAlloc.size());
+  RCLCPP_INFO_STREAM(logger, "[TrajOpt] timeAlloc:" << timeAlloc.size());
   _timeAlloc = timeAlloc;
   _Polygons  = corridors;
   N          = timeAlloc.size();
@@ -564,7 +567,7 @@ void CorridorMiniSnap::getHeadTailConstraint() {
 
 bool CorridorMiniSnap::primarySolveQP() {
   IOSQP solver;
-  ROS_INFO("[TrajOpt] start solving");
+  RCLCPP_INFO(logger, "[TrajOpt] start solving");
   Eigen::VectorXd q;
   q.resize(N * (N_ORDER + 1) * DIM);
   q.setZero();
@@ -590,13 +593,13 @@ bool CorridorMiniSnap::primarySolveQP() {
 
 bool CorridorMiniSnap::optimize(const std::vector<double> &factors, double delta) {
   getCostFunc(factors);
-  ROS_INFO("[TrajOpt] Generated Cost Func");
+  RCLCPP_INFO(logger, "[TrajOpt] Generated Cost Func");
   getHeadTailConstraint();
-  ROS_INFO("[TrajOpt] Generated Head Tail Constraint");
+  RCLCPP_INFO(logger, "[TrajOpt] Generated Head Tail Constraint");
   getTransitionConstraint(delta);
-  ROS_INFO("[TrajOpt] Generated Transitional Constraint");
+  RCLCPP_INFO(logger, "[TrajOpt] Generated Transitional Constraint");
   getContinuityConstraint();
-  ROS_INFO("[TrajOpt] Generated Continuity Constraint");
+  RCLCPP_INFO(logger, "[TrajOpt] Generated Continuity Constraint");
   // getCorridorConstraint();
   // std::cout << "Generated Corridor Constraint" << std::endl;
   bool isSuccess = primarySolveQP();
@@ -604,7 +607,7 @@ bool CorridorMiniSnap::optimize(const std::vector<double> &factors, double delta
 }
 
 bool CorridorMiniSnap::reOptimize() {
-  ROS_INFO("[TrajOpt] Solve new QP problem");
+  RCLCPP_INFO(logger, "[TrajOpt] Solve new QP problem");
   bool isSuccess = primarySolveQP();
   return isSuccess;
 }

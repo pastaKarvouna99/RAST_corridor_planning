@@ -1,7 +1,7 @@
 #ifndef IOSQP_HPP
 #define IOSQP_HPP
 
-#include <osqp/osqp.h>
+#include <osqp.h>
 #include <Eigen/Sparse>
 #include <memory>
 

@@ -11,8 +11,7 @@
 
 #ifndef CORRIDOR_MINI_SNAP_H_
 #define CORRIDOR_MINI_SNAP_H_
-#include <ros/ros.h>
-
+#include "rclcpp/rclcpp.hpp"
 #include <Eigen/Eigen>
 #include <Eigen/Sparse>
 #include <iostream>

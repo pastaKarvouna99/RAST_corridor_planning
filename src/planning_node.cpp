@@ -2,34 +2,36 @@
 // Created by clarence on 2022/2/8.
 //
 
-#include "ros/ros.h"
-#include <visualization_msgs/Marker.h>
-#include <visualization_msgs/MarkerArray.h>
-#include <geometry_msgs/TwistStamped.h>
-#include "gazebo_msgs/ModelStates.h"
-#include "geometry_msgs/PoseStamped.h"
-#include "geometry_msgs/PointStamped.h"
+#include "rclcpp/rclcpp.hpp"
+#include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
+#include "gazebo_msgs/msg/model_states.hpp"
+#include "geometry_msgs/msg/pose_stamped.hpp"
+#include "geometry_msgs/msg/point_stamped.hpp"
 #include <queue>
-#include "nav_msgs/Odometry.h"
-#include "std_msgs/Float64.h"
+#include "nav_msgs/msg/odometry.hpp"
+#include "std_msgs/msg/float64.hpp"
 #include "risk_aware_kinodynamic_a_star.h"
-#include "decomp_ros_msgs/DynPolyhedronArray.h"
-#include "decomp_ros_msgs/Polyhedron.h"
+#include "decomp_ros_msgs/msg/dyn_polyhedron_array.hpp"
+#include "decomp_ros_msgs/msg/polyhedron.hpp"
 #include <CorridorMiniSnap/corridor_minisnap.h>
-#include "nav_msgs/Path.h"
-#include "trajectory_msgs/JointTrajectoryPoint.h"
-#include "trajectory_msgs/MultiDOFJointTrajectory.h"
-#include "std_msgs/Float32MultiArray.h"
-#include "mav_msgs/default_topics.h"
-#include "trajectory_msgs/MultiDOFJointTrajectory.h"
+#include "nav_msgs/msg/path.hpp"
+#include "trajectory_msgs/msg/joint_trajectory_point.hpp"
+#include "trajectory_msgs/msg/multi_dof_joint_trajectory.hpp"
+#include "std_msgs/msg/float32_multi_array.hpp"
 #include <ctime>
 #include <chrono>
-#include "std_msgs/UInt8.h"
-
+#include "std_msgs/msg/u_int8.hpp"
+#include <atomic>
+#include <algorithm>
+#include <cmath>
 
 using namespace traj_opt;
 using namespace std;
 using namespace std::chrono;
+
+rclcpp::Node::SharedPtr n;
 
 Astar astar_planner;
 
@@ -40,8 +42,20 @@ queue<double> pose_att_time_queue;
 queue<Eigen::Vector3d> uav_position_global_queue;
 queue<Eigen::Quaternionf> uav_att_global_queue;
 
-ros::Publisher corridor_pub, color_vel_pub, trajectory_pub, pva_pub, pva_traj_pub, velocity_setpoint_pub, position_tracking_pub;
-ros::Publisher current_marker_pub, fov_pub, astar_result_pub, mode_pub, tracking_error_too_large_state_pub;
+
+rclcpp::Publisher<decomp_ros_msgs::msg::DynPolyhedronArray>::SharedPtr corridor_pub;
+rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr color_vel_pub;
+rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr trajectory_pub;
+rclcpp::Publisher<trajectory_msgs::msg::JointTrajectoryPoint>::SharedPtr pva_pub;
+rclcpp::Publisher<trajectory_msgs::msg::MultiDOFJointTrajectory>::SharedPtr pva_traj_pub;
+rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr velocity_setpoint_pub;
+rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr position_tracking_pub;
+
+rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr current_marker_pub;
+rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr fov_pub;
+rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr astar_result_pub;
+rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr mode_pub;
+rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr tracking_error_too_large_state_pub;
 
 Eigen::Vector3d uav_position_global;
 Eigen::Vector3d uav_velocity_global;
@@ -60,6 +74,7 @@ bool rviz_map_center_locked = false;
 bool position_received = false;
 bool trajectory_initialized = false;
 double goal_x = 60.0, goal_y = 0.0, goal_z = 1.5;
+std::atomic<bool> goal_received{false};
 
 bool in_safety_mode = false;
 Eigen::Vector3d p_store_for_em, v_store_for_em, a_store_for_em;
@@ -102,13 +117,13 @@ float risk_threshold_corridor = 2.5;
 
 std::vector<double> factors(5);
 
-geometry_msgs::PoseStamped map_pose_global;
+geometry_msgs::msg::PoseStamped map_pose_global;
 
-bool optimizationInCorridors(const decomp_ros_msgs::DynPolyhedronArray msg, const Eigen::Vector3d planning_start_map_center);
+bool optimizationInCorridors(const decomp_ros_msgs::msg::DynPolyhedronArray msg, const Eigen::Vector3d planning_start_map_center);
 
-void corridorsPublish(vector<Corridor*> &corridors, geometry_msgs::PoseStamped &map_pose, bool clear_corridors = false)
+void corridorsPublish(vector<Corridor*> &corridors, geometry_msgs::msg::PoseStamped &map_pose, bool clear_corridors = false)
 {
-    ROS_INFO("corridors num = %ld", corridors.size());
+    RCLCPP_INFO(n->get_logger(), "corridors num = %ld", corridors.size());
 
     if(clear_corridors){
         corridors.clear();
@@ -124,18 +139,18 @@ void corridorsPublish(vector<Corridor*> &corridors, geometry_msgs::PoseStamped &
         }
     }else{
         if(corridors.empty()) {
-            ROS_INFO("Empty corridors !");
+            RCLCPP_INFO(n->get_logger(),"Empty corridors !");
             return;
         }
     }
 
-    visualization_msgs::MarkerArray marker_array;
-    visualization_msgs::Marker marker;
+    visualization_msgs::msg::MarkerArray marker_array;
+    visualization_msgs::msg::Marker marker;
 
     marker.header.frame_id = "map";
-    marker.header.stamp = ros::Time::now();
-    marker.type = visualization_msgs::Marker::CUBE;
-    marker.action = visualization_msgs::Marker::ADD;
+    marker.header.stamp = n->now();
+    marker.type = visualization_msgs::msg::Marker::CUBE;
+    marker.action = visualization_msgs::msg::Marker::ADD;
     marker.ns = "cubes";
 
     marker.color.a = 0.2;
@@ -208,11 +223,11 @@ void corridorsPublish(vector<Corridor*> &corridors, geometry_msgs::PoseStamped &
         marker_array.markers.push_back(marker);
     }
 
-    current_marker_pub.publish(marker_array);
+    current_marker_pub->publish(marker_array);
 }
 
 
-void linesPublish(vector<Eigen::Vector3d> &points, int id, float r, float g, float b, float a, float width, int type=visualization_msgs::Marker::POINTS, bool clear_path = false)
+void linesPublish(vector<Eigen::Vector3d> &points, int id, float r, float g, float b, float a, float width, int type=visualization_msgs::msg::Marker::POINTS, bool clear_path = false)
 {
 
     if(clear_path){
@@ -224,17 +239,17 @@ void linesPublish(vector<Eigen::Vector3d> &points, int id, float r, float g, flo
         }
     }else{
         if(points.empty()) {
-            ROS_INFO("Empty path !");
+            RCLCPP_INFO(n->get_logger(),"Empty path !");
             return;
         }
     }
 
-    visualization_msgs::Marker marker;
+    visualization_msgs::msg::Marker marker;
 
     marker.header.frame_id = "map";
-    marker.header.stamp = ros::Time::now();
+    marker.header.stamp = n->now();
     marker.type = type;
-    marker.action = visualization_msgs::Marker::ADD;
+    marker.action = visualization_msgs::msg::Marker::ADD;
     marker.ns = "points_and_lines";
     marker.id = id;
 
@@ -251,19 +266,19 @@ void linesPublish(vector<Eigen::Vector3d> &points, int id, float r, float g, flo
 
     for(const auto & point : points)
     {
-        geometry_msgs::Point p;
+        geometry_msgs::msg::Point p;
         p.x = point.x();
         p.y = point.y();
         p.z = point.z();
         marker.points.push_back(p);
     }
 
-    astar_result_pub.publish(marker);
+    astar_result_pub->publish(marker);
 }
 
 
 
-void mapFutureStatusCallback(const std_msgs::Float32MultiArrayConstPtr &future_risk)
+void mapFutureStatusCallback(const std_msgs::msg::Float32MultiArray::ConstSharedPtr &future_risk)
 {
     future_risk_locked = true;
     for(int i=0; i<VOXEL_NUM; ++i){
@@ -304,20 +319,22 @@ int getPointSpatialIndexInMap(const PVAYPoint &p, const Eigen::Vector3d &map_cen
 }
 
 
-void trajectoryCallback(const ros::TimerEvent& e)
+void trajectoryCallback()
 {
-    static double last_end_time = ros::Time::now().toSec();
+    if (!goal_received.load())
+        return;
+    static double last_end_time = n->now().seconds();
 
-    ROS_WARN("Time interval between two plannings = %lf", ros::Time::now().toSec() - last_end_time);
+    RCLCPP_WARN(n->get_logger(), "Time interval between two plannings = %lf", n->now().seconds() - last_end_time);
 
     if(!future_risk_updated) return;
 
-    double trajectory_planning_start_time = ros::Time::now().toSec();
+    double trajectory_planning_start_time = n->now().seconds();
 
     /// Copy future status
     static float future_risk_planning[VOXEL_NUM][RISK_MAP_NUMBER];
     while(future_risk_locked){
-        ros::Duration(0.0001).sleep();
+        rclcpp::sleep_for(std::chrono::seconds(2));
     }
     future_risk_locked = true;
     for(int i=0; i<VOXEL_NUM; ++i){
@@ -336,8 +353,8 @@ void trajectoryCallback(const ros::TimerEvent& e)
     Eigen::Vector3d planning_start_map_center;
     planning_start_map_center << map_pose_global.pose.position.x, map_pose_global.pose.position.y, map_pose_global.pose.position.z;
 
-    geometry_msgs::PointStamped tracking_error_signal; // 0: normal 1: tracking error too large 2: safety mode
-    tracking_error_signal.header.stamp = ros::Time::now();
+    geometry_msgs::msg::PointStamped tracking_error_signal; // 0: normal 1: tracking error too large 2: safety mode
+    tracking_error_signal.header.stamp = n->now();
     tracking_error_signal.point.x = 0.0;
 
     if(in_safety_mode){
@@ -368,7 +385,7 @@ void trajectoryCallback(const ros::TimerEvent& e)
             // Empty the queue so it will enter safety mode
             std::queue<PVAYPoint> empty;
             std::swap( trajectory_piece, empty);
-            ROS_WARN("Current planned trajecotry not safe!");
+            RCLCPP_WARN(n->get_logger(), "Current planned trajecotry not safe!");
         }
         else if(!trajectory_piece.empty() && (p_store_for_em - uav_position_global).norm() > 1.0){
             // Tracking error too large
@@ -385,15 +402,15 @@ void trajectoryCallback(const ros::TimerEvent& e)
 
             planning_start_p = temp_p.position - planning_start_map_center;
 
-            ROS_WARN("Tracking error too large. Set a new start point.");
+            RCLCPP_WARN(n->get_logger(), "Tracking error too large. Set a new start point.");
             tracking_error_signal.point.x = 1.0;
         }
         else{
             if(trajectory_piece.size() > trajectory_piece_max_size * 0.8)
             {
                 /// Planning is not necessary
-                ROS_WARN("Planning is not necessary!");
-                last_end_time = ros::Time::now().toSec();
+                RCLCPP_WARN(n->get_logger(), "Planning is not necessary!");
+                last_end_time = n->now().seconds();
                 return;
             }
             else if(!trajectory_piece.empty()){
@@ -406,11 +423,11 @@ void trajectoryCallback(const ros::TimerEvent& e)
             }
         }
     }
-    tracking_error_too_large_state_pub.publish(tracking_error_signal);
+    tracking_error_too_large_state_pub->publish(tracking_error_signal);
 
 
     /***** P2: Risk-aware Kino-dynamic A*  ****/
-    double astar_start_time = ros::Time::now().toSec();
+    double astar_start_time = n->now().seconds();
 
     if(fabs(planning_start_v.x()) > astar_planner.v_max_xy){//} || fabs(planning_start_v.y()) > astar_planner.v_max_xy || fabs(planning_start_v.z()) > astar_planner.v_max_z){
         planning_start_v.x() = astar_planner.v_max_xy * planning_start_v.x() / fabs(planning_start_v.x());
@@ -456,7 +473,7 @@ void trajectoryCallback(const ros::TimerEvent& e)
     static double a_star_total_time = 0.0;
     static double a_star_max_time = 0.0;
     static int a_star_counter = 0;
-    double a_star_time = ros::Time::now().toSec() - astar_start_time;
+    double a_star_time = n->now().seconds() - astar_start_time;
     a_star_total_time += a_star_time;
     a_star_counter += 1;
 
@@ -464,9 +481,9 @@ void trajectoryCallback(const ros::TimerEvent& e)
         a_star_max_time = a_star_time;
     }
 
-    ROS_INFO("A* time = %lf", a_star_time);
-    ROS_INFO("A* AVG time = %lf", a_star_total_time / (double)a_star_counter );
-    ROS_INFO("A* MAX time = %lf", a_star_max_time);
+    RCLCPP_INFO(n->get_logger(), "A* time = %lf", a_star_time);
+    RCLCPP_INFO(n->get_logger(), "A* AVG time = %lf", a_star_total_time / (double)a_star_counter );
+    RCLCPP_INFO(n->get_logger(), "A* MAX time = %lf", a_star_max_time);
 
 
     if(result.size() > 1 && result.size() < 10){ //at least two nodes to build a corridor
@@ -524,11 +541,11 @@ void trajectoryCallback(const ros::TimerEvent& e)
             }
 
         }
-        linesPublish(a_star_traj_points_to_show, 1, 0.1, 0.9, 0.2, 1.0, 0.1, visualization_msgs::Marker::LINE_STRIP);
+        linesPublish(a_star_traj_points_to_show, 1, 0.1, 0.9, 0.2, 1.0, 0.1, visualization_msgs::msg::Marker::LINE_STRIP);
 
 
         /***** P3: Risk-constrained corridor ****/
-        double corridor_start_time = ros::Time::now().toSec();
+        double corridor_start_time = n->now().seconds();
         vector<Corridor*> corridors;
 
         astar_planner.findCorridors(corridors, 2);
@@ -538,7 +555,7 @@ void trajectoryCallback(const ros::TimerEvent& e)
         static double corridor_total_time = 0.0;
         static double corridor_max_time = 0.0;
         static int corridor_counter = 0;
-        double corridor_time = ros::Time::now().toSec() - corridor_start_time;
+        double corridor_time = n->now().seconds() - corridor_start_time;
         corridor_total_time += corridor_time;
         corridor_counter += 1;
 
@@ -546,13 +563,13 @@ void trajectoryCallback(const ros::TimerEvent& e)
             corridor_max_time = corridor_time;
         }
 
-        ROS_INFO("corridors time this = %lf",corridor_time);
-        ROS_INFO("corridors AVG time = %lf", corridor_total_time / (double)corridor_counter );
-        ROS_INFO("corridors MAX time = %lf", corridor_max_time);
+        RCLCPP_INFO(n->get_logger(), "corridors time this = %lf",corridor_time);
+        RCLCPP_INFO(n->get_logger(), "corridors AVG time = %lf", corridor_total_time / (double)corridor_counter );
+        RCLCPP_INFO(n->get_logger(), "corridors MAX time = %lf", corridor_max_time);
 
         /// Publish corridors to optimization planner
-        decomp_ros_msgs::DynPolyhedronArray corridor_msg;
-        corridor_msg.header.stamp = ros::Time::now();
+        decomp_ros_msgs::msg::DynPolyhedronArray corridor_msg;
+        corridor_msg.header.stamp = n->now();
         corridor_msg.start_pos.x = result[0]->x;
         corridor_msg.start_pos.y = result[0]->y;
         corridor_msg.start_pos.z = result[0]->z;
@@ -577,12 +594,12 @@ void trajectoryCallback(const ros::TimerEvent& e)
 
         for(auto & corridor : corridors)
         {
-            decomp_ros_msgs::DynPolyhedron corridor_this;
+            decomp_ros_msgs::msg::DynPolyhedron corridor_this;
             corridor_this.duration = a_star_search_time_step;
             for(const auto &surface : corridor->envelope.surfaces)
             {
-                geometry_msgs::Point point;
-                geometry_msgs::Point normal;
+                geometry_msgs::msg::Point point;
+                geometry_msgs::msg::Point normal;
                 point.x = surface.point.x;
                 point.y = surface.point.y;
                 point.z = surface.point.z;
@@ -595,24 +612,24 @@ void trajectoryCallback(const ros::TimerEvent& e)
 
             corridor_msg.dyn_polyhedrons.push_back(corridor_this);
         }
-        corridor_pub.publish(corridor_msg);
+        corridor_pub->publish(corridor_msg);
         /// Publish corridors to RVIZ
         corridorsPublish(corridors, map_pose_global);
 
 
         /***** P4: Trajectory Optimization *****/
-        double optimization_start_t = ros::Time::now().toSec();
+        double optimization_start_t = n->now().seconds();
         bool trajectory_optimized = optimizationInCorridors(corridor_msg, planning_start_map_center);
-        ROS_INFO("optimization time = %lf", ros::Time::now().toSec() - optimization_start_t);
+        RCLCPP_INFO(n->get_logger(), "optimization time = %lf", n->now().seconds() - optimization_start_t);
         if(!trajectory_optimized){
-            ROS_WARN("No optimization result!!");
+            RCLCPP_WARN(n->get_logger(), "No optimization result!!");
         }
 
     }else{ // A* no result
         /// Eliminate the left points in RVIZ
         vector<Eigen::Vector3d> points;
-        linesPublish(points, 0, 0.8, 0.3, 0.4, 1.0, 0.2, visualization_msgs::Marker::POINTS, true);
-        linesPublish(points, 1, 0.1, 0.9, 0.2, 1.0, 0.1, visualization_msgs::Marker::LINE_STRIP, true);
+        linesPublish(points, 0, 0.8, 0.3, 0.4, 1.0, 0.2, visualization_msgs::msg::Marker::POINTS, true);
+        linesPublish(points, 1, 0.1, 0.9, 0.2, 1.0, 0.1, visualization_msgs::msg::Marker::LINE_STRIP, true);
 
         vector<Corridor*> corridors;
         corridorsPublish(corridors, map_pose_global, true);
@@ -622,8 +639,8 @@ void trajectoryCallback(const ros::TimerEvent& e)
 //        std::swap( trajectory_piece, empty);
     }
 
-    ROS_INFO("Planning thread total time = %lf", ros::Time::now().toSec() - trajectory_planning_start_time);
-    last_end_time = ros::Time::now().toSec();
+    RCLCPP_INFO(n->get_logger(), "Planning thread total time = %lf", n->now().seconds() - trajectory_planning_start_time);
+    last_end_time = n->now().seconds();
 }
 
 
@@ -664,12 +681,12 @@ inline Eigen::Vector3d jetColor(double a) {
  * @param maxV
  */
 void visualizeTraj(const Trajectory& appliedTraj, const Eigen::Vector3d &planning_start_map_center, double maxV) {
-    visualization_msgs::Marker traj_marker;
+    visualization_msgs::msg::Marker traj_marker;
     traj_marker.header.frame_id = "map";
-    traj_marker.header.stamp = ros::Time::now();
-    traj_marker.type = visualization_msgs::Marker::LINE_LIST;
+    traj_marker.header.stamp = n->now();
+    traj_marker.type = visualization_msgs::msg::Marker::LINE_LIST;
     traj_marker.pose.orientation.w = 1.00;
-    traj_marker.action = visualization_msgs::Marker::ADD;
+    traj_marker.action = visualization_msgs::msg::Marker::ADD;
     traj_marker.id = 0;
     traj_marker.ns = "trajectory";
     traj_marker.color.r = 0.00;
@@ -680,14 +697,14 @@ void visualizeTraj(const Trajectory& appliedTraj, const Eigen::Vector3d &plannin
     double T = 0.05;
     Eigen::Vector3d lastX = appliedTraj.getPos(0.0) + planning_start_map_center;
     for (double t = T; t < appliedTraj.getDuration(); t += T) {
-        std_msgs::ColorRGBA c;
+        std_msgs::msg::ColorRGBA c;
         Eigen::Vector3d jets = jetColor(appliedTraj.getVel(t).norm() / maxV);
         c.r = jets[0];
         c.g = jets[1];
         c.b = jets[2];
         c.a = 0.8;
 
-        geometry_msgs::Point point;
+        geometry_msgs::msg::Point point;
         Eigen::Vector3d X = appliedTraj.getPos(t) + planning_start_map_center;
         point.x = lastX(0);
         point.y = lastX(1);
@@ -701,7 +718,7 @@ void visualizeTraj(const Trajectory& appliedTraj, const Eigen::Vector3d &plannin
         traj_marker.colors.push_back(c);
         lastX = X;
     }
-    color_vel_pub.publish(traj_marker);
+    color_vel_pub->publish(traj_marker);
 }
 
 
@@ -711,7 +728,7 @@ void visualizeTraj(const Trajectory& appliedTraj, const Eigen::Vector3d &plannin
  * @return std::vector<Eigen::Matrix<double, 6, -1>>
  */
 std::vector<Eigen::Matrix<double, 6, -1>> dynPolyArrayToVector(
-        const decomp_ros_msgs::DynPolyhedronArray& msgs) {
+        const decomp_ros_msgs::msg::DynPolyhedronArray& msgs) {
     std::vector<Eigen::Matrix<double, 6, -1>> polyhedra;
     polyhedra.reserve(msgs.dyn_polyhedrons.size());
     for (const auto& v : msgs.dyn_polyhedrons) {
@@ -735,7 +752,7 @@ std::vector<Eigen::Matrix<double, 6, -1>> dynPolyArrayToVector(
  * @return std::vector<double>
  */
 std::vector<double> dynPolyArrayToTimeAlloc(
-        const decomp_ros_msgs::DynPolyhedronArray& msgs) {
+        const decomp_ros_msgs::msg::DynPolyhedronArray& msgs) {
     std::vector<double> time_allocations;
     for (const auto& v: msgs.dyn_polyhedrons) {
         time_allocations.push_back(v.duration);
@@ -750,7 +767,7 @@ std::vector<double> dynPolyArrayToTimeAlloc(
  * @return Eigen::Matrix3d [pos, vel, acc]
  */
 Eigen::Matrix3d dynPolyArrayToInitPos(
-        const decomp_ros_msgs::DynPolyhedronArray& msg) {
+        const decomp_ros_msgs::msg::DynPolyhedronArray& msg) {
     Eigen::Matrix3d start;
     start.col(0) << msg.start_pos.x, msg.start_pos.y, msg.start_pos.z;
     start.col(1) << msg.start_vel.x, msg.start_vel.y, msg.start_vel.z;
@@ -764,7 +781,7 @@ Eigen::Matrix3d dynPolyArrayToInitPos(
  * @return Eigen::Matrix3d [pos, vel, acc]
  */
 Eigen::Matrix3d dynPolyArrayToEndPos(
-        const decomp_ros_msgs::DynPolyhedronArray& msg) {
+        const decomp_ros_msgs::msg::DynPolyhedronArray& msg) {
     Eigen::Matrix3d end;
     end.col(0) << msg.end_pos.x, msg.end_pos.y, msg.end_pos.z;
     end.col(1) << msg.end_vel.x, msg.end_vel.y, msg.end_vel.z;
@@ -774,9 +791,9 @@ Eigen::Matrix3d dynPolyArrayToEndPos(
 
 
 
-ros::Time traj_start_;
-ros::Time traj_end_;
-bool optimizationInCorridors(const decomp_ros_msgs::DynPolyhedronArray msg, const Eigen::Vector3d planning_start_map_center) {
+rclcpp::Time traj_start_;
+rclcpp::Time traj_end_;
+bool optimizationInCorridors(const decomp_ros_msgs::msg::DynPolyhedronArray msg, const Eigen::Vector3d planning_start_map_center) {
     auto corridors = dynPolyArrayToVector(msg);
     auto time_alloc = dynPolyArrayToTimeAlloc(msg);
 
@@ -806,12 +823,12 @@ bool optimizationInCorridors(const decomp_ros_msgs::DynPolyhedronArray msg, cons
     try{
         is_solved = mini_snap_.optimize(factors, delta_corridor);
     }catch(int e) {
-        ROS_ERROR("Optimizer crashed!");
+        RCLCPP_ERROR(n->get_logger(), "Optimizer crashed!");
         return false;
     }
 
     if (!is_solved) {
-        ROS_ERROR("No solution found for these corridors!");
+        RCLCPP_ERROR(n->get_logger(), "No solution found for these corridors!");
         return false;
     }
 
@@ -823,14 +840,14 @@ bool optimizationInCorridors(const decomp_ros_msgs::DynPolyhedronArray msg, cons
         try{
             is_solved = mini_snap_.reOptimize();
         }catch(int e) {
-            ROS_ERROR("Optimizer crashed!");
+            RCLCPP_ERROR(n->get_logger(), "Optimizer crashed!");
             return false;
         }
 
         if(is_solved){
             mini_snap_.getTrajectory(&traj_);
         }else{
-            ROS_ERROR("No solution found for these corridors!");
+            RCLCPP_ERROR(n->get_logger(), "No solution found for these corridors!");
             return false;
         }
     }  // apply minimum snap optimization
@@ -851,6 +868,7 @@ bool optimizationInCorridors(const decomp_ros_msgs::DynPolyhedronArray msg, cons
         p.acceleration = traj_.getAcc(time);
 
         /** Yaw direction planning: velocity direction **/
+        /*
         double yaw_sp = atan2(p.velocity.y(), p.velocity.x());
         static double max_delt_yaw = 0.05, max_yaw = 0.7, yaw_sp_last = 0.0;
         if(yaw_sp > yaw_sp_last + max_delt_yaw){
@@ -865,7 +883,38 @@ bool optimizationInCorridors(const decomp_ros_msgs::DynPolyhedronArray msg, cons
         }
 
         yaw_sp_last = yaw_sp;
+        p.yaw = yaw_sp; */
+
+        /** Yaw direction planning: velocity direction **/
+        double yaw_sp = atan2(p.velocity.y(), p.velocity.x());
+
+        static double max_delt_yaw = 0.05;
+        static double yaw_sp_last = 0.0;
+
+        // Calculate shortest angular difference
+        double delta_yaw = std::atan2(
+            std::sin(yaw_sp - yaw_sp_last),
+            std::cos(yaw_sp - yaw_sp_last)
+        );
+
+        // Limit incremental yaw change
+        delta_yaw = std::clamp(
+            delta_yaw,
+            -max_delt_yaw,
+            max_delt_yaw
+        );
+
+        yaw_sp = yaw_sp_last + delta_yaw;
+
+        // Wrap yaw to [-pi, pi]
+        yaw_sp = std::atan2(
+            std::sin(yaw_sp),
+            std::cos(yaw_sp)
+        );
+
+        yaw_sp_last = yaw_sp;
         p.yaw = yaw_sp;
+
         trajectory_to_nmpc.push(p);
 
         if(trajectory_piece.size() < trajectory_piece_max_size){
@@ -875,14 +924,14 @@ bool optimizationInCorridors(const decomp_ros_msgs::DynPolyhedronArray msg, cons
     trajectory_initialized = true;
 
 
-    static double time_last_planned = ros::Time::now().toSec();
-    double time_from_last_valid_planning =  ros::Time::now().toSec()-time_last_planned;
+    static double time_last_planned = n->now().seconds();
+    double time_from_last_valid_planning =  n->now().seconds()-time_last_planned;
     if(time_from_last_valid_planning < 0.15){
-        ROS_INFO("Time from last valid planning is = %lf s", time_from_last_valid_planning);
+        RCLCPP_INFO(n->get_logger(), "Time from last valid planning is = %lf s", time_from_last_valid_planning);
     }else{
-        ROS_ERROR("Time from last valid planning is = %lf s", time_from_last_valid_planning);
+        RCLCPP_ERROR(n->get_logger(), "Time from last valid planning is = %lf s", time_from_last_valid_planning);
     }
-    time_last_planned = ros::Time::now().toSec();
+    time_last_planned = n->now().seconds();
 
     queue<PVAYPoint> current_queue = trajectory_piece;
     vector<Eigen::Vector3d> queue_points_to_show;
@@ -950,8 +999,11 @@ bool optimizationInCorridors(const decomp_ros_msgs::DynPolyhedronArray msg, cons
     return  true;
 }
 
-void setpointCallback(const ros::TimerEvent& e)
+void setpointCallback()
 {
+    if (!goal_received.load())
+        return;
+
     if(!position_received || !trajectory_initialized){
         return;
     }
@@ -965,12 +1017,12 @@ void setpointCallback(const ros::TimerEvent& e)
     static double flight_start_time = 0.0;
 
 
-    trajectory_msgs::MultiDOFJointTrajectory traj_msg;
-    traj_msg.header.stamp = ros::Time::now();
+    trajectory_msgs::msg::MultiDOFJointTrajectory traj_msg;
+    traj_msg.header.stamp = n->now();
 
     /// Add current point
-    trajectory_msgs::MultiDOFJointTrajectoryPoint point;
-    geometry_msgs::Transform tr;
+    trajectory_msgs::msg::MultiDOFJointTrajectoryPoint point;
+    geometry_msgs::msg::Transform tr;
     tr.translation.x = uav_position_global.x();
     tr.translation.y = uav_position_global.y();
     tr.translation.z = uav_position_global.z();
@@ -980,7 +1032,7 @@ void setpointCallback(const ros::TimerEvent& e)
     tr.rotation.z = 0;
     point.transforms.push_back(tr);
 
-    geometry_msgs::Twist vel;
+    geometry_msgs::msg::Twist vel;
     vel.linear.x = uav_velocity_global.x();
     vel.linear.y = uav_velocity_global.y();
     vel.linear.z = uav_velocity_global.z();
@@ -999,8 +1051,8 @@ void setpointCallback(const ros::TimerEvent& e)
             auto p = trajectory_to_nmpc_copy.front();
             trajectory_to_nmpc_copy.pop();
 
-            trajectory_msgs::MultiDOFJointTrajectoryPoint point;
-            geometry_msgs::Transform tr;
+            trajectory_msgs::msg::MultiDOFJointTrajectoryPoint point;
+            geometry_msgs::msg::Transform tr;
             tr.translation.x = p.position.x();
             tr.translation.y = p.position.y();
             tr.translation.z = p.position.z();
@@ -1010,7 +1062,7 @@ void setpointCallback(const ros::TimerEvent& e)
             tr.rotation.z = 0;
             point.transforms.push_back(tr);
 
-            geometry_msgs::Twist vel;
+            geometry_msgs::msg::Twist vel;
             vel.linear.x = p.velocity.x();
             vel.linear.y = p.velocity.y();
             vel.linear.z = p.velocity.z();
@@ -1026,7 +1078,7 @@ void setpointCallback(const ros::TimerEvent& e)
 
         trajectory_piece.pop();
 
-        static double recorded_start_time = ros::Time::now().toSec();
+        static double recorded_start_time = n->now().seconds();
         flight_start_time = recorded_start_time;
 
     }else{
@@ -1036,11 +1088,11 @@ void setpointCallback(const ros::TimerEvent& e)
         /// TEST code: let hover height in safety mode be 1.0
         p_store_for_em.z() = 1.1;
 
-        ROS_WARN("No available trajectory point. Safety mode!");
+        RCLCPP_WARN(n->get_logger(), "No available trajectory point. Safety mode!");
         while(traj_msg.points.size() < 20)
         {
-            trajectory_msgs::MultiDOFJointTrajectoryPoint point;
-            geometry_msgs::Transform tr;
+            trajectory_msgs::msg::MultiDOFJointTrajectoryPoint point;
+            geometry_msgs::msg::Transform tr;
             tr.translation.x = p_store_for_em.x();
             tr.translation.y = p_store_for_em.y();
             tr.translation.z = p_store_for_em.z();
@@ -1050,7 +1102,7 @@ void setpointCallback(const ros::TimerEvent& e)
             tr.rotation.z = 0;
             point.transforms.push_back(tr);
 
-            geometry_msgs::Twist vel;
+            geometry_msgs::msg::Twist vel;
             vel.linear.x = 0.0;
             vel.linear.y = 0.0;
             vel.linear.z = 0.0;
@@ -1063,47 +1115,47 @@ void setpointCallback(const ros::TimerEvent& e)
     }
 
     /// Add predicted points if no enough points for mpc
-    geometry_msgs::Transform tr_last = traj_msg.points[traj_msg.points.size()-1].transforms[0];
-    geometry_msgs::Twist vel_last = traj_msg.points[traj_msg.points.size()-1].velocities[0];
+    geometry_msgs::msg::Transform tr_last = traj_msg.points[traj_msg.points.size()-1].transforms[0];
+    geometry_msgs::msg::Twist vel_last = traj_msg.points[traj_msg.points.size()-1].velocities[0];
 
     int counter = 0;
     while(traj_msg.points.size() < 20)
     {
         counter ++;
-        geometry_msgs::Transform tr_this = tr_last;
+        geometry_msgs::msg::Transform tr_this = tr_last;
         tr_this.rotation.x += counter * planning_time_step;
         tr_this.rotation.y += counter * planning_time_step;
-        geometry_msgs::Twist vel_this = vel_last;
+        geometry_msgs::msg::Twist vel_this = vel_last;
         vel_this.linear.z = 0.0;
 
-        trajectory_msgs::MultiDOFJointTrajectoryPoint point_this;
+        trajectory_msgs::msg::MultiDOFJointTrajectoryPoint point_this;
         point_this.transforms.push_back(tr_this);
         point_this.velocities.push_back(vel_this);
 
         traj_msg.points.push_back(point_this);
     }
 
-    pva_traj_pub.publish(traj_msg);
+    pva_traj_pub->publish(traj_msg);
 
     /// Publish the first control points to show tracking error
-    geometry_msgs::TwistStamped velocity_sp_msg;
-    velocity_sp_msg.header.stamp = ros::Time::now();
+    geometry_msgs::msg::TwistStamped velocity_sp_msg;
+    velocity_sp_msg.header.stamp = n->now();
     velocity_sp_msg.twist.linear.x = v_store_for_em(0);
     velocity_sp_msg.twist.linear.y = v_store_for_em(1);
     velocity_sp_msg.twist.linear.z = v_store_for_em(2);
-    velocity_setpoint_pub.publish(velocity_sp_msg);
+    velocity_setpoint_pub->publish(velocity_sp_msg);
 
 
-    geometry_msgs::PoseStamped pose_sp_msg;
-    pose_sp_msg.header.stamp = ros::Time::now();
+    geometry_msgs::msg::PoseStamped pose_sp_msg;
+    pose_sp_msg.header.stamp = n->now();
     pose_sp_msg.pose.position.x = p_store_for_em(0) - uav_position_global.x();
     pose_sp_msg.pose.position.y = p_store_for_em(1) - uav_position_global.y();
     pose_sp_msg.pose.position.z = p_store_for_em(2) - uav_position_global.z();
-    position_tracking_pub.publish(pose_sp_msg);
+    position_tracking_pub->publish(pose_sp_msg);
 
 
     /// Publish the pva setpoint.
-    trajectory_msgs::JointTrajectoryPoint pva_setpoint;
+    trajectory_msgs::msg::JointTrajectoryPoint pva_setpoint;
     pva_setpoint.positions.push_back(p_store_for_em.x()); //x
     pva_setpoint.positions.push_back(p_store_for_em.y()); //y
     pva_setpoint.positions.push_back(p_store_for_em.z()); //z
@@ -1117,26 +1169,27 @@ void setpointCallback(const ros::TimerEvent& e)
     pva_setpoint.accelerations.push_back(a_store_for_em.y());
     pva_setpoint.accelerations.push_back(a_store_for_em.z());
 
-    pva_pub.publish(pva_setpoint);
+    pva_pub->publish(pva_setpoint);
 
 
     /// Publish mode
-    std_msgs::UInt8 planning_mode;
+    std_msgs::msg::UInt8 planning_mode;
     if(in_safety_mode){
         planning_mode.data = 0;
     }else{
         planning_mode.data = 1;
     }
-    mode_pub.publish(planning_mode);
+    mode_pub->publish(planning_mode);
 
-
+    /*
     if(fabs(uav_position_global.x() - goal_x) < 2.f && fabs(uav_position_global.y() - goal_y) < 2.f)
     {
-        static double flight_end_time = ros::Time::now().toSec();
-        ROS_WARN_THROTTLE(1,"Flight finished, time = %lf ", flight_end_time - flight_start_time);
+        static double flight_end_time = n->now().seconds();
+        RCLCPP_WARN_THROTTLE(n->get_logger(), *n->get_clock(), 1000 ,"Flight finished, time = %lf ", flight_end_time - flight_start_time);
 
-        ros::shutdown();
+        rclcpp::shutdown();
     }
+    */
 
 
 }
@@ -1153,7 +1206,7 @@ static void split(const string& s, vector<string>& tokens, const string& delimit
 }
 
 
-void simPoseCallback(const geometry_msgs::PoseStamped &msg)
+void simPoseCallback(const geometry_msgs::msg::PoseStamped &msg)
 {
     if(!state_locked)
     {
@@ -1169,7 +1222,7 @@ void simPoseCallback(const geometry_msgs::PoseStamped &msg)
 
         uav_position_global_queue.push(uav_position_global);
         uav_att_global_queue.push(uav_att_global);
-        pose_att_time_queue.push(msg.header.stamp.toSec());
+        pose_att_time_queue.push(rclcpp::Time(msg.header.stamp).seconds());
 
         position_received = true;
     }
@@ -1185,7 +1238,7 @@ void simPoseCallback(const geometry_msgs::PoseStamped &msg)
 }
 
 
-void simVelocityCallback(const geometry_msgs::TwistStamped &msg)
+void simVelocityCallback(const geometry_msgs::msg::TwistStamped &msg)
 {
     uav_velocity_global.x() = msg.twist.linear.x;
     uav_velocity_global.y() = msg.twist.linear.y;
@@ -1199,7 +1252,7 @@ void simVelocityCallback(const geometry_msgs::TwistStamped &msg)
         init_v_flag = false;
     }
     else{
-        double delt_t = ros::Time::now().toSec() - last_time;
+        double delt_t = n->now().seconds() - last_time;
         uav_acceleration_global(0) = (uav_velocity_global(0) - last_vx) / delt_t;
         uav_acceleration_global(1) = (uav_velocity_global(1) - last_vy) / delt_t;
         uav_acceleration_global(2) = (uav_velocity_global(2) - last_vz) / delt_t;
@@ -1219,7 +1272,7 @@ void simVelocityCallback(const geometry_msgs::TwistStamped &msg)
         //ROS_INFO("acc=(%f, %f, %f)", uav_acceleration_global(0), uav_acceleration_global(1), uav_acceleration_global(2));
     }
 
-    last_time = ros::Time::now().toSec();
+    last_time = n->now().seconds();
     last_vx = uav_velocity_global(0);
     last_vy = uav_velocity_global(1);
     last_vz = uav_velocity_global(2);
@@ -1227,54 +1280,73 @@ void simVelocityCallback(const geometry_msgs::TwistStamped &msg)
 }
 
 
-void getParameterList(const ros::NodeHandle& nh) {
-    nh.getParam("/planning_node/p_goal_x", goal_x);
-    nh.getParam("/planning_node/p_goal_y", goal_y);
-    nh.getParam("/planning_node/p_goal_z", goal_z);
-    nh.getParam("/planning_node/max_vel", max_vel);
-    nh.getParam("/planning_node/max_acc", max_acc);
 
-    nh.getParam("/planning_node/max_vel_optimization", max_vel_optimization);
-    nh.getParam("/planning_node/max_acc_optimization", max_acc_optimization);
-    nh.getParam("/planning_node/max_differentiated_current_a", max_differentiated_current_a);
+void getParameterList(const rclcpp::Node::SharedPtr& n) {
+    goal_x = n->declare_parameter("p_goal_x", goal_x);
+    goal_y = n->declare_parameter("p_goal_y", goal_y);
+    goal_z = n->declare_parameter("p_goal_z", goal_z);
+    max_vel= n->declare_parameter("max_vel", max_vel);
+    max_acc = n->declare_parameter("max_acc", max_acc);
 
-    nh.getParam("/planning_node/use_height_limit", use_height_limit);
-    nh.getParam("/planning_node/height_limit_max", height_limit_max);
-    nh.getParam("/planning_node/height_limit_min", height_limit_min);
-    nh.getParam("/planning_node/sample_z_acc", sample_z_acc);
-    nh.getParam("/planning_node/expand_safety_distance", expand_safety_distance);
-    nh.getParam("/planning_node/trajectory_piece_max_size", trajectory_piece_max_size);
-    nh.getParam("/planning_node/nmpc_receive_points_num", nmpc_receive_points_num);
+    max_vel_optimization = n->declare_parameter("max_vel_optimization", max_vel_optimization);
+    max_acc_optimization = n->declare_parameter("max_acc_optimization", max_acc_optimization);
+    max_differentiated_current_a = n->declare_parameter("max_differentiated_current_a", max_differentiated_current_a);
 
-    nh.getParam("/planning_node/pos_factor", factors[0]);
-    nh.getParam("/planning_node/vel_factor", factors[1]);
-    nh.getParam("/planning_node/acc_factor", factors[2]);
-    nh.getParam("/planning_node/jerk_factor", factors[3]);
-    nh.getParam("/planning_node/snap_factor", factors[4]);
-    nh.getParam("/planning_node/delta_corridor", delta_corridor);
+    use_height_limit = n->declare_parameter("use_height_limit", use_height_limit);
+    height_limit_max = n->declare_parameter("height_limit_max", height_limit_max);
+    height_limit_min = n->declare_parameter("height_limit_min", height_limit_min);
+    sample_z_acc = n->declare_parameter("sample_z_acc", sample_z_acc);
+    expand_safety_distance = n->declare_parameter("expand_safety_distance", expand_safety_distance);
+    trajectory_piece_max_size = n->declare_parameter("trajectory_piece_max_size", trajectory_piece_max_size);
+    nmpc_receive_points_num = n->declare_parameter("nmpc_receive_points_num", nmpc_receive_points_num);
 
-    nh.getParam("/planning_node/planning_time_step", planning_time_step);
-    nh.getParam("/planning_node/a_star_acc_sample_step", a_star_acc_sample_step);
-    nh.getParam("/planning_node/a_star_search_time_step", a_star_search_time_step);
+    factors[0] = n->declare_parameter("pos_factor", factors[0]);
+    factors[1] = n->declare_parameter("vel_factor", factors[1]);
+    factors[2] = n->declare_parameter("acc_factor", factors[2]);
+    factors[3] = n->declare_parameter("jerk_factor", factors[3]);
+    factors[4] = n->declare_parameter("snap_factor", factors[4]);
+    delta_corridor = n->declare_parameter("delta_corridor", delta_corridor);
 
-    nh.getParam("/planning_node/rviz_map_center_locked", rviz_map_center_locked);
+    planning_time_step = n->declare_parameter("planning_time_step", planning_time_step);
+    a_star_acc_sample_step = n->declare_parameter("a_star_acc_sample_step", a_star_acc_sample_step);
+    a_star_search_time_step = n->declare_parameter("a_star_search_time_step", a_star_search_time_step);
 
-    nh.getParam("/planning_node/risk_threshold_motion_primitive", risk_threshold_motion_primitive);
-    nh.getParam("/planning_node/risk_threshold_single_voxel", risk_threshold_single_voxel);
-    nh.getParam("/planning_node/risk_threshold_corridor", risk_threshold_corridor);
+    rviz_map_center_locked = n->declare_parameter("rviz_map_center_locked", rviz_map_center_locked);
 
-    ROS_WARN("Parameter loaded! height_limit_max=%f", height_limit_max);
+    risk_threshold_motion_primitive = n->declare_parameter("risk_threshold_motion_primitive", risk_threshold_motion_primitive);
+    risk_threshold_single_voxel = n->declare_parameter("risk_threshold_single_voxel", risk_threshold_single_voxel);
+    risk_threshold_corridor = n->declare_parameter("risk_threshold_corridor", risk_threshold_corridor);
+
+    RCLCPP_WARN(n->get_logger(), "Parameter loaded! height_limit_max=%f", height_limit_max);
 }
 
+void goalCallback(const geometry_msgs::msg::PointStamped &msg)
+{
+    if (goal_received.load())
+        return;
+
+    goal_x = msg.point.x;
+    goal_y = msg.point.y;
+    goal_z = msg.point.z;
+
+    goal_received.store(true);
+
+    RCLCPP_INFO(
+        n->get_logger(),
+        "Benchmark goal received: (%.3f, %.3f, %.3f)",
+        goal_x, goal_y, goal_z
+    );
+}
 
 int main(int argc, char **argv)
 {
-    ros::init(argc, argv, "planning_node");
-    ros::NodeHandle n;
+
+    rclcpp::init(argc, argv);
+    n = rclcpp::Node::make_shared("planning_node");
 
     factors = {0,0.5,0.5,0,0};
 
-    /// Set parameters
+    // Set parameters
     getParameterList(n);
     astar_planner.setTimeParameters(a_star_search_time_step, planning_time_step);
     astar_planner.setHeightLimit(use_height_limit, height_limit_max, height_limit_min);
@@ -1282,41 +1354,81 @@ int main(int argc, char **argv)
     astar_planner.setMaximumVelAccAndStep(static_cast<float>(max_vel), static_cast<float>(max_vel), static_cast<float>(max_acc), static_cast<float>(max_acc/2.0), a_star_acc_sample_step);
     astar_planner.setRiskThreshold(risk_threshold_motion_primitive, risk_threshold_single_voxel, risk_threshold_corridor);
 
-    ros::Subscriber future_risk_sub = n.subscribe("/my_map/future_risk_full_array", 1, mapFutureStatusCallback);
-    ros::Subscriber pose_sub = n.subscribe("/mavros/local_position/pose", 1, simPoseCallback);
-    ros::Subscriber vel_sub = n.subscribe("/mavros/local_position/velocity_local", 1, simVelocityCallback);
+    // QOS profiles
+    const rclcpp::QoS regular_qos = rclcpp::QoS(1);
+    const rclcpp::QoS latched_qos = rclcpp::QoS(1).transient_local();
 
-    current_marker_pub = n.advertise<visualization_msgs::MarkerArray>("/visualization_marker", 1);
+    // Callback groups
+    auto risk_group = n->create_callback_group(
+        rclcpp::CallbackGroupType::MutuallyExclusive);
 
-    astar_result_pub = n.advertise<visualization_msgs::Marker>("/astar_result", 1);
-    fov_pub = n.advertise<visualization_msgs::Marker>("/visualization_fov", 1);
+    auto pose_group = n->create_callback_group(
+        rclcpp::CallbackGroupType::MutuallyExclusive);
 
-    trajectory_pub = n.advertise<nav_msgs::Path>("/vis_waypoint_path", 1);
+    auto velocity_group = n->create_callback_group(
+        rclcpp::CallbackGroupType::MutuallyExclusive);
 
-    corridor_pub = n.advertise<decomp_ros_msgs::DynPolyhedronArray>("/traj_opt/corridors", 1);
-
-
-    color_vel_pub = n.advertise<visualization_msgs::Marker>("/colored_trajectory", 1);
-
-    pva_traj_pub = n.advertise<trajectory_msgs::MultiDOFJointTrajectory>("/command/trajectory", 1, true);
     
-    velocity_setpoint_pub = n.advertise<geometry_msgs::TwistStamped>("/command/velocity_setpoint", 1, true);
-    position_tracking_pub = n.advertise<geometry_msgs::PoseStamped>("/command/position_tracking_error", 1, true);
+    auto planning_group = n->create_callback_group(
+        rclcpp::CallbackGroupType::MutuallyExclusive);
 
-    mode_pub = n.advertise<std_msgs::UInt8>("/traj_opt/mode", 1);
-    tracking_error_too_large_state_pub = n.advertise<geometry_msgs::PointStamped>("/traj_opt/tracking_error_too_large_signal", 1);
-    pva_pub = n.advertise<trajectory_msgs::JointTrajectoryPoint>("/pva_setpoint", 1, true);
-
-
-    ros::Duration(2).sleep();
-
-    ros::Timer timer2 = n.createTimer(ros::Duration(planning_time_step), trajectoryCallback);
-    ros::Timer timer3 = n.createTimer(ros::Duration(planning_time_step), setpointCallback);
+    auto setpoint_group = n->create_callback_group(
+        rclcpp::CallbackGroupType::MutuallyExclusive);
 
 
-    ros::AsyncSpinner spinner(3); // Use 3 threads
-    spinner.start();
-    ros::waitForShutdown();
+    rclcpp::SubscriptionOptions options;
+
+    options.callback_group = risk_group;
+    rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr future_risk_sub = n->create_subscription<std_msgs::msg::Float32MultiArray>("/my_map/future_risk_full_array", latched_qos, mapFutureStatusCallback, options);
+
+    options.callback_group = pose_group;
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub = n->create_subscription<geometry_msgs::msg::PoseStamped>("/mavros/local_position/pose", regular_qos, simPoseCallback, options);
+
+    options.callback_group = velocity_group;
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr vel_sub = n->create_subscription<geometry_msgs::msg::TwistStamped>("/mavros/local_position/velocity_local", regular_qos, simVelocityCallback, options);
+
+    options.callback_group = planning_group;
+
+    auto goal_sub =
+        n->create_subscription<geometry_msgs::msg::PointStamped>(
+            "/benchmark/goal",
+            latched_qos,
+            &goalCallback,
+            options
+        );
+
+    current_marker_pub = n->create_publisher<visualization_msgs::msg::MarkerArray>("/visualization_marker", regular_qos);
+
+    astar_result_pub = n->create_publisher<visualization_msgs::msg::Marker>("/astar_result", regular_qos);
+    fov_pub = n->create_publisher<visualization_msgs::msg::Marker>("/visualization_fov", regular_qos);
+
+    trajectory_pub = n->create_publisher<nav_msgs::msg::Path>("/vis_waypoint_path", regular_qos);
+
+    corridor_pub = n->create_publisher<decomp_ros_msgs::msg::DynPolyhedronArray>("/traj_opt/corridors", regular_qos);
+
+
+    color_vel_pub = n->create_publisher<visualization_msgs::msg::Marker>("/colored_trajectory", regular_qos);
+
+    pva_traj_pub = n->create_publisher<trajectory_msgs::msg::MultiDOFJointTrajectory>("/command/trajectory", latched_qos);
+
+    velocity_setpoint_pub = n->create_publisher<geometry_msgs::msg::TwistStamped>("/command/velocity_setpoint", latched_qos);
+    position_tracking_pub = n->create_publisher<geometry_msgs::msg::PoseStamped>("/command/position_tracking_error", latched_qos);
+
+    mode_pub = n->create_publisher<std_msgs::msg::UInt8>("/traj_opt/mode", regular_qos);
+    tracking_error_too_large_state_pub = n->create_publisher<geometry_msgs::msg::PointStamped>("/traj_opt/tracking_error_too_large_signal", regular_qos);
+    pva_pub = n->create_publisher<trajectory_msgs::msg::JointTrajectoryPoint>("/pva_setpoint", latched_qos);
+
+
+    rclcpp::sleep_for(std::chrono::seconds(2));
+
+    rclcpp::TimerBase::SharedPtr timer2 = rclcpp::create_timer(n, n->get_clock(), rclcpp::Duration::from_seconds(planning_time_step), &trajectoryCallback, planning_group);
+    rclcpp::TimerBase::SharedPtr timer3 = rclcpp::create_timer(n, n->get_clock(), rclcpp::Duration::from_seconds(planning_time_step), &setpointCallback, setpoint_group);
+
+    //ros::AsyncSpinner spinner(3); // Use 3 threads
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 3);
+    executor.add_node(n);
+    executor.spin();
+    rclcpp::shutdown();
 
     return 0;
 }

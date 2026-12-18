@@ -25,8 +25,46 @@ find_package(decomp_ros_msgs REQUIRED)
 add_definitions(${PCL_DEFINITIONS})
 
 
-find_package(osqp REQUIRED)
+# RAST requires the legacy OSQP 0.6.x C API.
+# Tested with OSQP v0.6.3.
+find_package(osqp CONFIG REQUIRED)
+message(STATUS "OSQP configuration: ${osqp_DIR}")
 
+# Verify compatibility with the legacy OSQP API.
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
+
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_LIBRARIES osqp::osqp)
+
+# Recheck compatibility whenever CMake configures the project.
+unset(OSQP_LEGACY_API_COMPATIBLE CACHE)
+check_cxx_source_compiles("
+    #include <osqp.h>
+    int main()
+    {
+        OSQPWorkspace* workspace = nullptr;
+        OSQPData data{};
+        OSQPSettings settings{};
+
+        osqp_set_default_settings(&settings);
+
+        c_int result = osqp_setup(
+            &workspace, &data, &settings
+        );
+
+        return result;
+    }
+" OSQP_LEGACY_API_COMPATIBLE)
+cmake_pop_check_state()
+if(NOT OSQP_LEGACY_API_COMPATIBLE)
+    message(FATAL_ERROR
+        "Incompatible OSQP installation found at: ${osqp_DIR}\n"
+        "RAST requires the legacy OSQP 0.6.x API.\n"
+        "Please use OSQP v0.6.3 and specify its location "
+        "with -Dosqp_DIR=/path/to/osqp/build"
+    )
+endif()
 
 include_directories(
   include
@@ -44,10 +82,19 @@ ament_target_dependencies(MINIMUM_SNAP_CORRIDOR
 target_link_libraries(MINIMUM_SNAP_CORRIDOR
         osqp::osqp
 )
-include_directories(/usr/local/include/munkres)
-set(MunkresLIB
-        /usr/local/lib/libmunkres.a
-        )
+
+# Find Munkres library
+find_path(MUNKRES_INCLUDE_DIR
+    NAMES munkres.h
+    PATH_SUFFIXES munkres
+)
+find_library(MunkresLIB
+    NAMES munkres
+)
+if(NOT MUNKRES_INCLUDE_DIR OR NOT MunkresLIB)
+    message(FATAL_ERROR "Munkres library not found")
+endif()
+include_directories(${MUNKRES_INCLUDE_DIR})
 
 add_executable(map_sim_example src/map_sim_example.cpp)
 target_link_libraries(map_sim_example ${PCL_LIBRARIES} ${MunkresLIB})
